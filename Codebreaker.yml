@@ -1,0 +1,113 @@
+name: Cryptanalysis Sharded Sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which primitive(s) to attack'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - dca_v21
+          - dca_320
+          - chiloom
+          - hadtile_v1
+          - aurum_gl10
+      trials_scale:
+        description: 'Multiplier for trial counts (1 = fast ~5m, 4 = heavy ~20m, 16 = deep ~80m)'
+        required: true
+        default: '1'
+        type: string
+      shards:
+        description: 'Number of parallel shards per primitive (free plan supports up to 20 concurrent)'
+        required: true
+        default: '4'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '4'
+          - '8'
+
+permissions:
+  contents: read
+
+jobs:
+  setup-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.gen.outputs.jobs }}
+    steps:
+      - id: gen
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          target = "${{ github.event.inputs.target }}"
+          n_shards = int("${{ github.event.inputs.shards }}")
+          prims = ["dca_v21", "dca_320", "chiloom", "hadtile_v1", "aurum_gl10"] if target == "all" else [target]
+          jobs = [{"primitive": p, "shard": i, "total_shards": n_shards} for p in prims for i in range(n_shards)]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("jobs=" + json.dumps(jobs) + "\n")
+          print(f"Generated {len(jobs)} jobs: {prims} x {n_shards} shards")
+          EOF
+
+  attack:
+    needs: setup-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.setup-matrix.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile C99 attacks
+        if: matrix.primitive != 'aurum_gl10'
+        run: |
+          gcc -std=c99 -O3 -march=native -Wall -Wextra src/attack_${{ matrix.primitive }}.c -lm -o attack_bin
+
+      - name: Run shard (${{ matrix.primitive }} ${{ matrix.shard }}/${{ matrix.total_shards }})
+        run: |
+          mkdir -p results
+          OUT="results/${{ matrix.primitive }}_s${{ matrix.shard }}.txt"
+          if [ "${{ matrix.primitive }}" = "aurum_gl10" ]; then
+            python3 src/attack_aurum_gl10.py --shard ${{ matrix.shard }} --total-shards ${{ matrix.total_shards }} --scale ${{ github.event.inputs.trials_scale }} | tee "$OUT"
+          else
+            ./attack_bin ${{ matrix.shard }} ${{ matrix.total_shards }} ${{ github.event.inputs.trials_scale }} | tee "$OUT"
+          fi
+          {
+            echo "### ${{ matrix.primitive }} (shard ${{ matrix.shard }}/${{ matrix.total_shards }})"
+            echo '```'
+            cat "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shard result
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.primitive }}-s${{ matrix.shard }}
+          path: results/
+          retention-days: 14
+
+  summarize:
+    needs: attack
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_results
+      - name: Combine results into summary
+        run: |
+          {
+            echo "## CodeBreaker Combined Summary"
+            find all_results -name '*.txt' | sort | while read -r f; do
+              echo "### $(basename "$f")"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
