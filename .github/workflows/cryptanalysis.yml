@@ -32,7 +32,7 @@ on:
           - '8'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   setup-matrix:
@@ -52,6 +52,18 @@ jobs:
               f.write("jobs=" + json.dumps(jobs) + "\n")
           print(f"Generated {len(jobs)} jobs: {prims} x {n_shards} shards")
           EOF
+
+  constant-time-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and check disassembly (gcc)
+        run: |
+          for p in dca_v21 dca_320; do
+            gcc -std=c99 -O3 -fno-inline -Wall -Wextra src/attack_${p}.c -lm -o ct_${p}
+            echo "=== $p (non-loop branches/cmov/div) ==="
+            objdump -d -M intel ct_${p} | grep -E '^\s+[0-9a-f]+:.*\b(cmov[a-z]+|div|idiv)\b' || echo "CLEAN: 0 cmov/div"
+          done
 
   attack:
     needs: setup-matrix
@@ -73,13 +85,14 @@ jobs:
         run: |
           mkdir -p results
           OUT="results/${{ matrix.primitive }}_s${{ matrix.shard }}.txt"
+          UNIQUE_SHARD=$(( ${{ matrix.shard }} + (${{ github.run_number }} * 100) ))
           if [ "${{ matrix.primitive }}" = "aurum_gl10" ]; then
-            python3 src/attack_aurum_gl10.py --shard ${{ matrix.shard }} --total-shards ${{ matrix.total_shards }} --scale ${{ github.event.inputs.trials_scale }} | tee "$OUT"
+            python3 src/attack_aurum_gl10.py --shard "$UNIQUE_SHARD" --total-shards ${{ matrix.total_shards }} --scale ${{ github.event.inputs.trials_scale }} | tee "$OUT"
           else
-            ./attack_bin ${{ matrix.shard }} ${{ matrix.total_shards }} ${{ github.event.inputs.trials_scale }} | tee "$OUT"
+            ./attack_bin "$UNIQUE_SHARD" ${{ matrix.total_shards }} ${{ github.event.inputs.trials_scale }} | tee "$OUT"
           fi
           {
-            echo "### ${{ matrix.primitive }} (shard ${{ matrix.shard }}/${{ matrix.total_shards }})"
+            echo "### ${{ matrix.primitive }} (shard ${{ matrix.shard }}/${{ matrix.total_shards }}, run #${{ github.run_number }})"
             echo '```'
             cat "$OUT"
             echo '```'
@@ -93,21 +106,30 @@ jobs:
           retention-days: 14
 
   summarize:
-    needs: attack
+    needs: [attack, constant-time-audit]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: all_results
-      - name: Combine results into summary
+      - name: Combine results and commit latest_summary.md
         run: |
+          mkdir -p results
           {
-            echo "## CodeBreaker Combined Summary"
+            echo "# CodeBreaker Combined Summary (run #${{ github.run_number }})"
+            echo ""
             find all_results -name '*.txt' | sort | while read -r f; do
-              echo "### $(basename "$f")"
+              echo "## $(basename "$f")"
               echo '```'
               cat "$f"
               echo '```'
             done
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > results/latest_summary.md
+          cat results/latest_summary.md >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results/latest_summary.md
+          git diff --cached --quiet || git commit -m "Update results/latest_summary.md (run #${{ github.run_number }})"
+          git push origin main
