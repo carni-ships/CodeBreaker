@@ -11,6 +11,7 @@ on:
         options:
           - all
           - dca_v21
+          - dca_v22
           - dca_320
           - chiloom
           - hadtile_v1
@@ -46,7 +47,7 @@ jobs:
           import json, os
           target = "${{ github.event.inputs.target }}"
           n_shards = int("${{ github.event.inputs.shards }}")
-          prims = ["dca_v21", "dca_320", "chiloom", "hadtile_v1", "aurum_gl10"] if target == "all" else [target]
+          prims = ["dca_v22", "dca_v21", "dca_320", "chiloom", "hadtile_v1", "aurum_gl10"] if target == "all" else [target]
           jobs = [{"primitive": p, "shard": i, "total_shards": n_shards} for p in prims for i in range(n_shards)]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("jobs=" + json.dumps(jobs) + "\n")
@@ -59,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and check disassembly (gcc)
         run: |
-          for p in dca_v21 dca_320; do
+          for p in dca_v22 dca_v21 dca_320; do
             gcc -std=c99 -O3 -fno-inline -Wall -Wextra src/attack_${p}.c -lm -o ct_${p}
             echo "=== $p (non-loop branches/cmov/div) ==="
             objdump -d -M intel ct_${p} | grep -E '^\s+[0-9a-f]+:.*\b(cmov[a-z]+|div|idiv)\b' || echo "CLEAN: 0 cmov/div"
